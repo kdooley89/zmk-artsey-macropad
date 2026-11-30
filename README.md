@@ -54,6 +54,11 @@ The screen is a custom ZMK status screen in
 - **While typing:** output (USB/BT) top-left, battery top-right, layer name
   bottom-left, and a small pixel critter bottom-right. The critter blinks now
   and then and hops on every key press.
+- **Command name:** when a key sends something, its name replaces the layer
+  name for 1.5 s: `Esc`, `Mode`, `Rewind`, `Dictate`, `Ctrl+C`, `1 Yes`,
+  `2 Always`, `Enter`, `F13`-`F20`, media keys, and `/clear` or `/compact`
+  as the combo types them. Layer, Bluetooth, and USB/BT keys don't show a
+  name; the layer and output status already show those.
 - **Idle (5 s without a key press):** the status text hides and the critter
   wanders the screen. It walks, looks around, hops, and blinks at random.
 - **Idle 2 minutes:** it walks to the middle and naps, with floating Zs.
@@ -73,6 +78,7 @@ the screen stays lit until deep sleep.
 | Seconds before the critter comes out | `CONFIG_ZMK_IDLE_TIMEOUT` (ms) in `config/paintbrush_pad.conf` |
 | Nap and screen-off times, frame speed | `#define`s at the top of `status_screen.c` |
 | Critter shape | `build_mascot()` in `status_screen.c` (built from 2x2-pixel blocks) |
+| Command names and how long they show | `name_for_key()` and `CMD_SHOW_MS` in `status_screen.c` |
 | Animations | `pick_next_action()` and `tick_idle()` in `status_screen.c` |
 | Go back to ZMK's stock screen | add `CONFIG_ZMK_DISPLAY_STATUS_SCREEN_BUILT_IN=y` and remove `CONFIG_ZMK_DISPLAY_BLANK_ON_IDLE=n` in the `.conf` |
 

@@ -3,7 +3,8 @@
  *
  * While you type: output status (top-left), battery (top-right), layer name
  * (bottom-left), and a small pixel critter in the bottom-right corner that
- * blinks and hops on each key press.
+ * blinks and hops on each key press. When a key sends a command, its name
+ * ("Esc", "Mode", "/clear", ...) replaces the layer name for a moment.
  *
  * When ZMK reports idle (CONFIG_ZMK_IDLE_TIMEOUT), the status text hides and
  * the critter wanders the screen: walks, looks around, hops, blinks. After
@@ -14,13 +15,16 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/display.h>
 #include <zephyr/sys/atomic.h>
+#include <zephyr/spinlock.h>
 #include <lvgl.h>
 
 #include <zmk/display.h>
@@ -28,6 +32,9 @@
 #include <zmk/event_manager.h>
 #include <zmk/events/activity_state_changed.h>
 #include <zmk/events/position_state_changed.h>
+#include <zmk/events/keycode_state_changed.h>
+#include <dt-bindings/zmk/hid_usage_pages.h>
+#include <dt-bindings/zmk/modifiers.h>
 
 #if IS_ENABLED(CONFIG_ZMK_WIDGET_LAYER_STATUS)
 #include <zmk/display/widgets/layer_status.h>
@@ -44,6 +51,8 @@
 #define TICK_MS 100                             /* animation frame time */
 #define MASCOT_SLEEP_AFTER_MS (2 * 60 * 1000)   /* idle time before the nap */
 #define MASCOT_OFF_AFTER_MS (30 * 60 * 1000)    /* idle time before screen off */
+#define CMD_SHOW_MS 1500                        /* how long a command name shows */
+#define DOUBLE_TAP_MS 500                       /* Esc Esc / Globe Globe window */
 
 /* ---- Geometry ---------------------------------------------------------- */
 
@@ -59,6 +68,8 @@
 
 #define SLEEP_AFTER_TICKS (MASCOT_SLEEP_AFTER_MS / TICK_MS)
 #define OFF_AFTER_TICKS (MASCOT_OFF_AFTER_MS / TICK_MS)
+#define CMD_SHOW_TICKS (CMD_SHOW_MS / TICK_MS)
+#define CMD_MAX_LEN 12
 
 /* Match the mono theme: dark-on-light unless CONFIG_ZMK_DISPLAY_INVERT. */
 #define FG (IS_ENABLED(CONFIG_ZMK_DISPLAY_INVERT) ? lv_color_white() : lv_color_black())
@@ -78,6 +89,14 @@ static lv_obj_t *legs[4];
 static lv_obj_t *zz[2];
 static lv_obj_t *status_objs[3];
 static int status_count;
+static lv_obj_t *layer_obj;   /* hidden while a command name shows */
+static lv_obj_t *cmd_label;
+static int cmd_ticks_left;
+
+/* Last command name, written by the keycode listener, shown by the timer. */
+static struct k_spinlock cmd_lock;
+static char cmd_text[CMD_MAX_LEN + 1];
+static uint32_t cmd_seq, cmd_seq_shown;
 
 enum action { ACT_STAND, ACT_WALK, ACT_LOOK, ACT_HOP, ACT_NAP };
 
@@ -232,9 +251,18 @@ static void pick_next_action(void) {
 
 /* ---- Modes ------------------------------------------------------------- */
 
+static void show_layer_name(void) {
+    cmd_ticks_left = 0;
+    set_hidden(cmd_label, true);
+    if (layer_obj != NULL) {
+        set_hidden(layer_obj, idle);
+    }
+}
+
 static void enter_idle(void) {
     idle = true;
     idle_ticks = 0;
+    show_layer_name();
     for (int i = 0; i < status_count; i++) {
         set_hidden(status_objs[i], true);
     }
@@ -258,7 +286,35 @@ static void enter_active(void) {
     start_action(ACT_STAND, 0);
 }
 
+/* Show a new command name if one came in; restore the layer name after. */
+static void tick_command(void) {
+    char text[CMD_MAX_LEN + 1];
+    bool fresh = false;
+
+    K_SPINLOCK(&cmd_lock) {
+        if (cmd_seq != cmd_seq_shown) {
+            cmd_seq_shown = cmd_seq;
+            memcpy(text, cmd_text, sizeof(text));
+            fresh = true;
+        }
+    }
+
+    if (fresh) {
+        lv_label_set_text(cmd_label, text);
+        if (cmd_ticks_left == 0) {
+            set_hidden(cmd_label, false);
+            if (layer_obj != NULL) {
+                set_hidden(layer_obj, true);
+            }
+        }
+        cmd_ticks_left = CMD_SHOW_TICKS;
+    } else if (cmd_ticks_left > 0 && --cmd_ticks_left == 0) {
+        show_layer_name();
+    }
+}
+
 static void tick_active(void) {
+    tick_command();
     if (atomic_cas(&key_pressed, 1, 0)) {
         key_hop_t = 0;
     }
@@ -383,6 +439,138 @@ ZMK_LISTENER(paintbrush_mascot, mascot_listener);
 ZMK_SUBSCRIPTION(paintbrush_mascot, zmk_activity_state_changed);
 ZMK_SUBSCRIPTION(paintbrush_mascot, zmk_position_state_changed);
 
+/* ---- Command names ----------------------------------------------------- */
+
+/*
+ * Names come from the keycodes the pad sends, not from key positions, so
+ * combos, macros and tap-vs-hold keys all show what actually happened.
+ * HID usage IDs are used directly: dt-bindings/zmk/keys.h defines one-letter
+ * macros (U, C, ...) that clash with ordinary C names.
+ */
+#define KEY_A 0x04
+#define KEY_C 0x06
+#define KEY_Z 0x1D
+#define KEY_1 0x1E
+#define KEY_2 0x1F
+#define KEY_ENTER 0x28
+#define KEY_ESC 0x29
+#define KEY_TAB 0x2B
+#define KEY_SLASH 0x38
+#define KEY_F13 0x68
+#define KEY_F24 0x73
+
+#define CONS_NEXT 0xB5
+#define CONS_PREV 0xB6
+#define CONS_PLAY_PAUSE 0xCD
+#define CONS_MUTE 0xE2
+#define CONS_VOL_UP 0xE9
+#define CONS_VOL_DN 0xEA
+#define CONS_GLOBE 0x29D
+
+static int64_t last_esc_ms = -DOUBLE_TAP_MS;
+static int64_t last_globe_ms = -DOUBLE_TAP_MS;
+static bool typing_slash;   /* a macro is typing "/something" */
+
+static bool double_tap(int64_t *last_ms) {
+    int64_t now = k_uptime_get();
+    bool twice = now - *last_ms < DOUBLE_TAP_MS;
+    *last_ms = twice ? -DOUBLE_TAP_MS : now;
+    return twice;
+}
+
+/* Called with cmd_lock held. Returns false for keys with no name. */
+static bool name_for_key(const struct zmk_keycode_state_changed *ev, char *out) {
+    uint8_t mods = ev->implicit_modifiers | ev->explicit_modifiers;
+    const char *name = NULL;
+
+    if (ev->usage_page == HID_USAGE_KEY) {
+        uint32_t k = ev->keycode;
+
+        if (typing_slash && k >= KEY_A && k <= KEY_Z) {
+            size_t len = strlen(out);
+            if (len < CMD_MAX_LEN) {
+                out[len] = 'a' + (k - KEY_A);
+                out[len + 1] = '\0';
+            }
+            return true;
+        }
+        if (typing_slash && k == KEY_ENTER) {
+            typing_slash = false;
+            return true; /* keep showing "/clear", not "Enter" */
+        }
+        typing_slash = false;
+
+        if (k == KEY_SLASH) {
+            typing_slash = true;
+            name = "/";
+        } else if (k == KEY_ESC) {
+            name = double_tap(&last_esc_ms) ? "Rewind" : "Esc";
+        } else if (k == KEY_TAB) {
+            name = (mods & (MOD_LSFT | MOD_RSFT)) ? "Mode" : "Tab";
+        } else if (k == KEY_C && (mods & (MOD_LCTL | MOD_RCTL))) {
+            name = "Ctrl+C";
+        } else if (k == KEY_1) {
+            name = "1 Yes";
+        } else if (k == KEY_2) {
+            name = "2 Always";
+        } else if (k == KEY_ENTER) {
+            name = "Enter";
+        } else if (k >= KEY_F13 && k <= KEY_F24) {
+            snprintf(out, CMD_MAX_LEN + 1, "F%d", 13 + (int)(k - KEY_F13));
+            return true;
+        }
+    } else if (ev->usage_page == HID_USAGE_CONSUMER) {
+        typing_slash = false;
+        switch (ev->keycode) {
+        case CONS_GLOBE:
+            name = double_tap(&last_globe_ms) ? "Dictate" : "Globe";
+            break;
+        case CONS_PLAY_PAUSE:
+            name = "Play/Pause";
+            break;
+        case CONS_VOL_UP:
+            name = "Vol +";
+            break;
+        case CONS_VOL_DN:
+            name = "Vol -";
+            break;
+        case CONS_MUTE:
+            name = "Mute";
+            break;
+        case CONS_NEXT:
+            name = "Next";
+            break;
+        case CONS_PREV:
+            name = "Prev";
+            break;
+        }
+    }
+
+    if (name == NULL) {
+        return false;
+    }
+    strncpy(out, name, CMD_MAX_LEN);
+    out[CMD_MAX_LEN] = '\0';
+    return true;
+}
+
+static int command_listener(const zmk_event_t *eh) {
+    const struct zmk_keycode_state_changed *ev = as_zmk_keycode_state_changed(eh);
+    if (ev == NULL || !ev->state) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    K_SPINLOCK(&cmd_lock) {
+        if (name_for_key(ev, cmd_text)) {
+            cmd_seq++;
+        }
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(paintbrush_command, command_listener);
+ZMK_SUBSCRIPTION(paintbrush_command, zmk_keycode_state_changed);
+
 #if IS_ENABLED(CONFIG_ZMK_WIDGET_LAYER_STATUS)
 static struct zmk_widget_layer_status layer_status_widget;
 #endif
@@ -413,8 +601,17 @@ lv_obj_t *zmk_display_status_screen(void) {
 #endif
 #if IS_ENABLED(CONFIG_ZMK_WIDGET_LAYER_STATUS)
     zmk_widget_layer_status_init(&layer_status_widget, screen);
-    add_status(screen, zmk_widget_layer_status_obj(&layer_status_widget), LV_ALIGN_BOTTOM_LEFT);
+    layer_obj = zmk_widget_layer_status_obj(&layer_status_widget);
+    add_status(screen, layer_obj, LV_ALIGN_BOTTOM_LEFT);
 #endif
+
+    /* Same spot and font as the layer name; clipped short of the critter. */
+    cmd_label = lv_label_create(screen);
+    lv_obj_set_style_text_font(cmd_label, lv_theme_get_font_small(screen), LV_PART_MAIN);
+    lv_label_set_long_mode(cmd_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(cmd_label, MASCOT_MAX_X - 2);
+    lv_obj_align(cmd_label, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    set_hidden(cmd_label, true);
 
     build_mascot(screen);
 
