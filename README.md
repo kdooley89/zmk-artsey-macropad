@@ -51,6 +51,15 @@ BetterTouchTool, or per-app settings.
 The screen is a custom ZMK status screen in
 `boards/shields/paintbrush_pad/status_screen.c`.
 
+| While typing | Idle | Napping |
+|---|---|---|
+| ![Status view with the critter hopping on key presses](docs/oled-active.gif) | ![Critter walking, looking around and hopping](docs/oled-wander.gif) | ![Critter asleep with floating Zs](docs/oled-nap.gif) |
+
+The GIFs are simulated renderings (4x scale) made by
+`uv run tools/render_oled_gifs.py`, not captures from the board. On the real
+screen the status text uses ZMK's fonts and icons, and the idle animations play
+in random order.
+
 - **While typing:** output (USB/BT) top-left, battery top-right, layer name
   bottom-left, and a small pixel critter bottom-right. The critter blinks now
   and then and hops on every key press.
@@ -80,6 +89,7 @@ the screen stays lit until deep sleep.
 | Critter shape | `build_mascot()` in `status_screen.c` (built from 2x2-pixel blocks) |
 | Command names and how long they show | `name_for_key()` and `CMD_SHOW_MS` in `status_screen.c` |
 | Animations | `pick_next_action()` and `tick_idle()` in `status_screen.c` |
+| README GIFs | `tools/render_oled_gifs.py` (keep its critter in sync with `status_screen.c`) |
 | Go back to ZMK's stock screen | add `CONFIG_ZMK_DISPLAY_STATUS_SCREEN_BUILT_IN=y` and remove `CONFIG_ZMK_DISPLAY_BLANK_ON_IDLE=n` in the `.conf` |
 
 The shield's `Kconfig.defconfig` selects the custom screen and enables the
